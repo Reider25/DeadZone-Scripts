@@ -1,7 +1,10 @@
-﻿using UnityEngine;
+using UnityEngine;
 using UnityEngine.AI;
+using cowsins;
 
-public class ZombieAI : MonoBehaviour
+[RequireComponent(typeof(NavMeshAgent))]
+[RequireComponent(typeof(AudioSource))]
+public class ZombieAI : MonoBehaviour, IDamageable
 {
     [Header("Target")]
     public Transform target;
@@ -10,293 +13,237 @@ public class ZombieAI : MonoBehaviour
     public float walkSpeed = 1.5f;
     public float runSpeed = 3.5f;
     public float detectDistance = 20f;
-    public float stopDistance = 1f;
+    public float attackDistance = 2f;
 
     [Header("Wander")]
     public float wanderRadius = 15f;
-    public float wanderTimer = 5f;
-
-    [Header("Idle Wander")]
-    public float idleTimeMin = 2f;
-    public float idleTimeMax = 5f;
+    public float wanderInterval = 5f;
 
     [Header("Attack")]
-    public float attackCooldown = 2f;
-
-    [Header("Animation")]
-    public float acceleration = 6f;
-    public float animationDamping = 0.2f;
+    public float attackCooldown = 1.5f;
+    public int attackDamage = 20;
 
     [Header("Health")]
     public int maxHealth = 100;
 
-    private int currentHealth;
+    [Header("Audio")]
+    public AudioClip growlClip;
+    public AudioClip attackClip;
+    public AudioClip hitClip;
+    public AudioClip deathClip;
+    public AudioClip footstepClip;
+
+    [Header("Loot")]
+    public GameObject dropPrefab;
+    [Range(0, 100)]
+    public float dropChance = 50f;
 
     private Animator animator;
     private NavMeshAgent agent;
+    private AudioSource audioSource;
 
-    private float currentSpeed;
-    private float targetSpeed;
+    private int currentHealth;
 
     private float attackTimer;
-    private float wanderCounter;
+    private float wanderTimer;
 
-    private bool isAttacking;
     private bool isDead;
-    private bool isHit;
+    private bool isAttacking;
+    private bool hasDetectedPlayer;
 
-    // IDLE WANDER
-    private bool isIdleWander;
-    private float idleTimer;
+    private static readonly int SpeedHash =
+        Animator.StringToHash("Speed");
 
-    // RANDOM ATTACK
-    private int attackIndex;
+    private static readonly int AttackHash =
+        Animator.StringToHash("Attack");
 
-    private void Start()
+    private static readonly int HitHash =
+        Animator.StringToHash("Hit");
+
+    private static readonly int DeathHash =
+        Animator.StringToHash("Death");
+
+    private static readonly int AttackIndexHash =
+        Animator.StringToHash("AttackIndex");
+
+    void Awake()
     {
-        currentHealth = maxHealth;
-
         animator = GetComponentInChildren<Animator>();
-
         agent = GetComponent<NavMeshAgent>();
+        audioSource = GetComponent<AudioSource>();
+    }
 
-        agent.speed = walkSpeed;
-        agent.acceleration = 20f;
-        agent.angularSpeed = 120f;
-        agent.stoppingDistance = stopDistance;
+    void OnEnable()
+    {
+        isDead = false;
+        isAttacking = false;
+        hasDetectedPlayer = false;
+        currentHealth = maxHealth;
+        attackTimer = 0f;
+        wanderTimer = wanderInterval;
 
-        // Auto find player
         if (target == null)
         {
             GameObject player =
                 GameObject.FindGameObjectWithTag("Player");
 
             if (player != null)
-            {
                 target = player.transform;
-            }
         }
 
-        // Random animation speed
-        animator.speed = Random.Range(0.95f, 1.05f);
+        if (agent != null)
+        {
+            agent.enabled = true;
+            agent.isStopped = false;
+            agent.speed = walkSpeed;
+            agent.stoppingDistance = attackDistance;
+        }
 
-        wanderCounter = wanderTimer;
+        Collider col = GetComponent<Collider>();
+        if (col != null)
+            col.enabled = true;
+
+        if (animator != null)
+        {
+            animator.Rebind();
+            animator.Update(0f);
+        }
     }
 
-    private void Update()
+    private float distanceTimer = 0f;
+    private float cachedDistance = 100f;
+
+    void Update()
     {
-        if (target == null || isDead)
+        if (isDead || target == null)
             return;
 
         attackTimer += Time.deltaTime;
-        wanderCounter += Time.deltaTime;
+        wanderTimer += Time.deltaTime;
+        distanceTimer += Time.deltaTime;
 
-        // HIT STUN
-        if (isHit)
+        if (distanceTimer >= 0.2f)
         {
-            targetSpeed = 0f;
-
-            currentSpeed = Mathf.Lerp(
-                currentSpeed,
-                0f,
-                acceleration * Time.deltaTime
-            );
-
-            agent.isStopped = true;
-
-            animator.SetFloat(
-                "Speed",
-                0f,
-                animationDamping,
-                Time.deltaTime
-            );
-
-            return;
+            cachedDistance =
+                Vector3.Distance(
+                    transform.position,
+                    target.position);
+            distanceTimer = 0f;
         }
 
-        float distance =
-            Vector3.Distance(
-                transform.position,
-                target.position
-            );
-
-        // PLAYER DETECTED
-        if (distance <= detectDistance)
+        if (cachedDistance <= detectDistance)
         {
-            isIdleWander = false;
+            ChasePlayer(cachedDistance);
+        }
+        else
+        {
+            Wander();
+            hasDetectedPlayer = false;
+        }
 
-            // ATTACK
-            if (distance <= stopDistance)
+        animator.SetFloat(
+            SpeedHash,
+            agent.velocity.magnitude / runSpeed,
+            0.15f,
+            Time.deltaTime);
+    }
+
+    private float pathTimer = 0f;
+
+    void ChasePlayer(float distance)
+    {
+        if (!hasDetectedPlayer)
+        {
+            PlaySound(growlClip);
+            hasDetectedPlayer = true;
+        }
+
+        FaceTarget();
+
+        if (distance <= attackDistance)
+        {
+            agent.isStopped = true;
+
+            if (!isAttacking &&
+                attackTimer >= attackCooldown)
             {
-                targetSpeed = 0f;
-
-                agent.isStopped = true;
-
-                if (!isAttacking &&
-                    attackTimer >= attackCooldown)
-                {
-                    attackIndex = Random.Range(0, 2);
-
-                    animator.SetInteger(
-                        "AttackIndex",
-                        attackIndex
-                    );
-
-                    animator.SetTrigger("Attack");
-
-                    isAttacking = true;
-
-                    attackTimer = 0f;
-
-                    Invoke(
-                        nameof(ResetAttack),
-                        attackCooldown
-                    );
-                }
-            }
-            else
-            {
-                // CHASE
-                targetSpeed = runSpeed;
-
-                agent.isStopped = false;
-
-                agent.speed = runSpeed;
-
-                agent.SetDestination(
-                    target.position
-                );
+                Attack();
             }
         }
         else
         {
-            // IDLE WANDER
-            if (isIdleWander)
+            agent.isStopped = false;
+            agent.speed = runSpeed;
+            
+            pathTimer += Time.deltaTime;
+            if (pathTimer >= 0.25f)
             {
-                targetSpeed = 0f;
-
-                idleTimer -= Time.deltaTime;
-
-                agent.isStopped = true;
-
-                if (idleTimer <= 0f)
-                {
-                    isIdleWander = false;
-
-                    wanderCounter = wanderTimer;
-                }
-            }
-            else
-            {
-                // NORMAL WANDER
-                targetSpeed = walkSpeed;
-
-                agent.isStopped = false;
-
-                agent.speed = walkSpeed;
-
-                if (wanderCounter >= wanderTimer)
-                {
-                    Vector3 newPos =
-                        RandomNavSphere(
-                            transform.position,
-                            wanderRadius,
-                            -1
-                        );
-
-                    agent.SetDestination(newPos);
-
-                    wanderCounter = 0;
-
-                    // RANDOM IDLE
-                    if (Random.value > 0.5f)
-                    {
-                        StartIdle();
-                    }
-                }
+                agent.SetDestination(target.position);
+                pathTimer = 0f;
             }
         }
-
-        // Smooth animation
-        currentSpeed = Mathf.Lerp(
-            currentSpeed,
-            targetSpeed,
-            acceleration * Time.deltaTime
-        );
-
-        float normalizedSpeed =
-            Mathf.Clamp01(
-                currentSpeed / runSpeed
-            );
-
-        animator.SetFloat(
-            "Speed",
-            normalizedSpeed,
-            animationDamping,
-            Time.deltaTime
-        );
     }
 
-    // RANDOM POSITION
-    public static Vector3 RandomNavSphere(
-        Vector3 origin,
-        float distance,
-        int layermask
-    )
+    void Wander()
     {
-        Vector3 randomDirection =
-            Random.insideUnitSphere * distance;
+        agent.speed = walkSpeed;
 
-        randomDirection += origin;
+        if (wanderTimer < wanderInterval)
+            return;
 
-        NavMeshHit navHit;
+        Vector3 destination =
+            RandomNavSphere(
+                transform.position,
+                wanderRadius);
 
-        NavMesh.SamplePosition(
-            randomDirection,
-            out navHit,
-            distance,
-            layermask
-        );
+        agent.SetDestination(destination);
 
-        return navHit.position;
+        wanderTimer = 0f;
     }
 
-    // START IDLE
-    private void StartIdle()
+    void Attack()
     {
-        isIdleWander = true;
+        isAttacking = true;
+        attackTimer = 0;
 
-        idleTimer = Random.Range(
-            idleTimeMin,
-            idleTimeMax
-        );
+        animator.SetInteger(
+            AttackIndexHash,
+            Random.Range(0, 2));
 
-        agent.isStopped = true;
+        animator.SetTrigger(AttackHash);
+
+        PlaySound(attackClip);
+
+        Invoke(nameof(ResetAttack),
+            attackCooldown);
     }
 
-    private void ResetAttack()
+    void ResetAttack()
     {
         isAttacking = false;
-
-        animator.ResetTrigger("Attack");
     }
 
-    private void ResetHit()
+    public void AttackHit()
     {
-        isHit = false;
+        if (target == null)
+            return;
 
-        if (!isDead)
-        {
-            agent.isStopped = false;
-        }
-    }
+        float distance =
+            Vector3.Distance(
+                transform.position,
+                target.position);
 
-    // TEST DAMAGE
-    private void OnTriggerEnter(Collider other)
-    {
-        if (other.isTrigger && !isDead)
+        if (distance > attackDistance + 0.5f)
+            return;
+
+        IDamageable damageable =
+            target.GetComponent<IDamageable>();
+
+        if (damageable != null)
         {
-            TakeDamage(25);
+            damageable.Damage(
+                attackDamage,
+                false);
         }
     }
 
@@ -307,20 +254,9 @@ public class ZombieAI : MonoBehaviour
 
         currentHealth -= damage;
 
-        animator.SetTrigger("Hit");
+        animator.SetTrigger(HitHash);
 
-        isHit = true;
-
-        agent.isStopped = true;
-
-        CancelInvoke(nameof(ResetHit));
-
-        float randomHitStun =
-            Random.Range(0.3f, 0.8f);
-
-        Invoke(nameof(ResetHit), randomHitStun);
-
-        Debug.Log("Zombie HP: " + currentHealth);
+        PlaySound(hitClip);
 
         if (currentHealth <= 0)
         {
@@ -328,31 +264,111 @@ public class ZombieAI : MonoBehaviour
         }
     }
 
-    private void Die()
+    public void Damage(float damage,
+        bool isHeadshot)
     {
+        TakeDamage(
+            Mathf.RoundToInt(damage));
+    }
+
+    void Die()
+    {
+        if (isDead)
+            return;
+
         isDead = true;
 
-        currentSpeed = 0f;
+        PlaySound(deathClip);
 
         agent.isStopped = true;
         agent.enabled = false;
 
-        animator.SetBool("isDeath", true);
-        animator.SetTrigger("Death");
+        animator.SetTrigger(DeathHash);
 
-        GetComponent<Collider>().isTrigger = true;
+        Collider col =
+            GetComponent<Collider>();
 
-        Rigidbody rb = GetComponent<Rigidbody>();
+        if (col != null)
+            col.enabled = false;
 
-        if (rb != null)
+        TryDropLoot();
+
+        Invoke(nameof(DeactivateZombie), 6f);
+    }
+
+    void DeactivateZombie()
+    {
+        gameObject.SetActive(false);
+    }
+
+    void TryDropLoot()
+    {
+        if (dropPrefab == null)
+            return;
+
+        float chance =
+            Random.Range(0f, 100f);
+
+        if (chance <= dropChance)
         {
-            rb.linearVelocity = Vector3.zero;
-            rb.angularVelocity = Vector3.zero;
-
-            rb.useGravity = false;
-            rb.isKinematic = true;
+            Instantiate(
+                dropPrefab,
+                transform.position,
+                Quaternion.identity);
         }
+    }
 
-        Destroy(gameObject, 5f);
+    void FaceTarget()
+    {
+        Vector3 dir =
+            target.position -
+            transform.position;
+
+        dir.y = 0;
+
+        if (dir.sqrMagnitude < 0.01f)
+            return;
+
+        Quaternion rot =
+            Quaternion.LookRotation(dir);
+
+        transform.rotation =
+            Quaternion.Slerp(
+                transform.rotation,
+                rot,
+                Time.deltaTime * 8f);
+    }
+
+    public void PlayFootstep()
+    {
+        PlaySound(footstepClip);
+    }
+
+    void PlaySound(AudioClip clip)
+    {
+        if (clip == null)
+            return;
+
+        audioSource.PlayOneShot(clip);
+    }
+
+    public static Vector3 RandomNavSphere(
+        Vector3 origin,
+        float distance)
+    {
+        Vector3 randomDirection =
+            Random.insideUnitSphere * distance;
+
+        randomDirection += origin;
+
+        NavMeshHit hit;
+
+        NavMesh.SamplePosition(
+            randomDirection,
+            out hit,
+            distance,
+            NavMesh.AllAreas);
+
+        return hit.position;
     }
 }

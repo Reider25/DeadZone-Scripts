@@ -1,34 +1,159 @@
-﻿using UnityEngine;
+using UnityEngine;
 
 public class Spawm : MonoBehaviour
 {
-    [Header("Zombie")]
-    public GameObject zombiePrefab;
+    [Header("Zombies")]
+    public GameObject[] zombiePrefabs;
 
     [Header("Spawn Settings")]
-    public int maxZombie = 10;
+    public int maxZombie = 30;
     public float spawnInterval = 3f;
 
     [Header("Spawn Area")]
     public Vector3 spawnAreaSize =
         new Vector3(50f, 0f, 50f);
 
+    [Header("Player")]
+    public Transform player;
+
+    [Header("Object Pool")]
+    public int poolSize = 60;
+    private System.Collections.Generic.Dictionary<GameObject, System.Collections.Generic.List<GameObject>> poolDictionary = new System.Collections.Generic.Dictionary<GameObject, System.Collections.Generic.List<GameObject>>();
+
     private float timer;
-    private int currentZombie;
+
+    private void Start()
+    {
+        if (zombiePrefabs == null || zombiePrefabs.Length == 0)
+            return;
+
+        int perPrefabSize = Mathf.Max(1, poolSize / zombiePrefabs.Length);
+
+        foreach (GameObject prefab in zombiePrefabs)
+        {
+            if (prefab == null) continue;
+
+            poolDictionary[prefab] = new System.Collections.Generic.List<GameObject>();
+            for (int i = 0; i < perPrefabSize; i++)
+            {
+                GameObject zombie = Instantiate(prefab, transform.position, Quaternion.identity);
+                zombie.SetActive(false);
+                poolDictionary[prefab].Add(zombie);
+            }
+        }
+    }
+
+    private GameObject GetPooledZombie(GameObject prefab)
+    {
+        if (poolDictionary.TryGetValue(prefab, out var poolList))
+        {
+            foreach (GameObject zombie in poolList)
+            {
+                if (!zombie.activeInHierarchy)
+                    return zombie;
+            }
+
+            GameObject newZombie = Instantiate(prefab, transform.position, Quaternion.identity);
+            newZombie.SetActive(false);
+            poolList.Add(newZombie);
+            return newZombie;
+        }
+        return null;
+    }
 
     private void Update()
     {
+        UpdateDirectorSettings();
+
         timer += Time.deltaTime;
 
         if (timer >= spawnInterval)
         {
             timer = 0f;
 
-            if (currentZombie < maxZombie)
-            {
-                SpawnZombie();
-            }
+            SpawnWave();
         }
+
+        CheckCamperPunishment();
+    }
+
+    private void UpdateDirectorSettings()
+    {
+        if (AIDirector.Instance == null)
+            return;
+
+        switch (AIDirector.Instance.currentState)
+        {
+            case AIDirector.DirectorState.Calm:
+                spawnInterval = 5f;
+                break;
+
+            case AIDirector.DirectorState.BuildUp:
+                spawnInterval = 3f;
+                break;
+
+            case AIDirector.DirectorState.Attack:
+                spawnInterval = 1f;
+                break;
+
+            case AIDirector.DirectorState.Recovery:
+                spawnInterval = 8f;
+                break;
+        }
+    }
+
+    private void SpawnWave()
+    {
+        if (zombiePrefabs == null ||
+            zombiePrefabs.Length == 0)
+        {
+            Debug.LogWarning(
+                "Chưa gán Zombie Prefab!"
+            );
+
+            return;
+        }
+
+        int currentZombie =
+            AIDirector.Instance != null
+            ? AIDirector.Instance.GetZombieCount()
+            : 0;
+
+        if (currentZombie >= GetWaveLimit())
+            return;
+
+        int spawnAmount = 1;
+
+        if (AIDirector.Instance != null)
+        {
+            spawnAmount =
+                AIDirector.Instance
+                .GetRecommendedSpawnCount();
+        }
+
+        for (int i = 0; i < spawnAmount; i++)
+        {
+            currentZombie =
+                AIDirector.Instance != null
+                ? AIDirector.Instance.GetZombieCount()
+                : currentZombie;
+
+            if (currentZombie >= maxZombie)
+                break;
+
+            SpawnZombie();
+        }
+        if (AIDirector.Instance != null)
+        {
+            Debug.Log(
+                "Director State = " +
+                AIDirector.Instance.currentState
+            );
+        }
+        Debug.Log(
+            "Spawn Amount = " +
+            spawnAmount
+        );
     }
 
     private void SpawnZombie()
@@ -37,32 +162,88 @@ public class Spawm : MonoBehaviour
             transform.position +
             new Vector3(
                 Random.Range(
-                    -spawnAreaSize.x / 2,
-                    spawnAreaSize.x / 2
+                    -spawnAreaSize.x / 2f,
+                    spawnAreaSize.x / 2f
                 ),
                 0f,
                 Random.Range(
-                    -spawnAreaSize.z / 2,
-                    spawnAreaSize.z / 2
+                    -spawnAreaSize.z / 2f,
+                    spawnAreaSize.z / 2f
                 )
             );
 
-        Instantiate(
-            zombiePrefab,
-            randomPos,
-            Quaternion.identity
-        );
+        if (zombiePrefabs == null || zombiePrefabs.Length == 0)
+            return;
 
-        currentZombie++;
+        int randomIndex = Random.Range(0, zombiePrefabs.Length);
+        GameObject selectedPrefab = zombiePrefabs[randomIndex];
+
+        if (selectedPrefab == null) return;
+
+        GameObject zombie = GetPooledZombie(selectedPrefab);
+
+        if (zombie != null)
+        {
+            zombie.transform.position = randomPos;
+            zombie.transform.rotation = Quaternion.identity;
+            zombie.SetActive(true);
+        }
     }
 
-    // Gọi khi zombie chết
-    public void ZombieDead()
+    private void CheckCamperPunishment()
     {
-        currentZombie--;
+        if (AIDirector.Instance == null)
+            return;
+
+        if (!AIDirector.Instance.ShouldPunishCamper())
+            return;
+
+        if (player == null)
+            return;
+
+        if (AIDirector.Instance.GetZombieCount()
+            >= maxZombie)
+            return;
+
+        SpawnBehindPlayer();
     }
 
-    // Vẽ vùng spawn
+    private void SpawnBehindPlayer()
+    {
+        if (zombiePrefabs == null ||
+            zombiePrefabs.Length == 0)
+            return;
+
+        Vector3 spawnPos =
+            player.position -
+            player.forward * 8f;
+
+        spawnPos +=
+            new Vector3(
+                Random.Range(-3f, 3f),
+                0f,
+                Random.Range(-3f, 3f)
+            );
+
+        int randomIndex = Random.Range(0, zombiePrefabs.Length);
+        GameObject selectedPrefab = zombiePrefabs[randomIndex];
+
+        if (selectedPrefab == null) return;
+
+        GameObject zombie = GetPooledZombie(selectedPrefab);
+
+        if (zombie != null)
+        {
+            zombie.transform.position = spawnPos;
+            zombie.transform.rotation = Quaternion.identity;
+            zombie.SetActive(true);
+
+            Debug.Log(
+                "[DIRECTOR] Camper Punishment Spawn!"
+            );
+        }
+    }
+
     private void OnDrawGizmosSelected()
     {
         Gizmos.color = Color.green;
@@ -72,4 +253,15 @@ public class Spawm : MonoBehaviour
             spawnAreaSize
         );
     }
+
+    private int GetWaveLimit()
+    {
+        if (WaveManager.Instance == null)
+            return maxZombie;
+
+        return
+            WaveManager.Instance.baseZombieCount +
+            (WaveManager.Instance.currentWave * 5);
+    }
+
 }
